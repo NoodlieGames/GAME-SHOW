@@ -1,0 +1,858 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { 
+  getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, 
+  serverTimestamp, arrayUnion, runTransaction, getDoc
+} from 'firebase/firestore';
+import { Loader2, Zap, Users, Trophy, Play, Settings, X, Check, ArrowRight, User, Cpu, Volume2, VolumeX } from 'lucide-react';
+
+/* -------------------------------------------------------------------------- */
+/* FIREBASE INIT                               */
+/* -------------------------------------------------------------------------- */
+
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+const app = Object.keys(firebaseConfig).length > 0 ? initializeApp(firebaseConfig) : null;
+const auth = app ? getAuth(app) : null;
+const db = app ? getFirestore(app) : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app';
+
+/* -------------------------------------------------------------------------- */
+/* DATA                                    */
+/* -------------------------------------------------------------------------- */
+
+const SKINS = ['🦊', '🦄', '🤖', '👽', '🦁', '🐸', '🐙', '🐯', '🐼', '🐨', '🐷', '🐵'];
+const NAMES = ['Speedy', 'Lucky', 'Brainy', 'Champ', 'Sparky', 'Ace', 'Nova', 'Jazz'];
+
+const SAMPLE_QUESTIONS = [
+  { q: "What is the capital of France?", a: "Paris" },
+  { q: "Which planet is known as the Red Planet?", a: "Mars" },
+  { q: "What is 7 multiplied by 8?", a: "56" },
+  { q: "Who wrote 'Romeo and Juliet'?", a: "William Shakespeare" },
+  { q: "What is the chemical symbol for Gold?", a: "Au" },
+  { q: "How many legs does a spider have?", a: "8" },
+  { q: "What is the largest ocean on Earth?", a: "Pacific Ocean" },
+  { q: "In which year did the Titanic sink?", a: "1912" },
+];
+
+/* -------------------------------------------------------------------------- */
+/* UTILITIES                                 */
+/* -------------------------------------------------------------------------- */
+
+const generateRoomCode = () => Math.random().toString(36).substring(2, 6).toUpperCase();
+
+const playSound = (type) => {
+  const AudioContext = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContext) return;
+  const ctx = new AudioContext();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+
+  const now = ctx.currentTime;
+  
+  if (type === 'buzz') {
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(150, now);
+    osc.frequency.exponentialRampToValueAtTime(50, now + 0.5);
+    gain.gain.setValueAtTime(0.5, now);
+    gain.gain.exponentialRampToValueAtTime(0.01, now + 0.5);
+    osc.start(now);
+    osc.stop(now + 0.5);
+  } else if (type === 'correct') {
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(440, now);
+    osc.frequency.setValueAtTime(880, now + 0.1);
+    gain.gain.setValueAtTime(0.1, now);
+    gain.gain.linearRampToValueAtTime(0, now + 0.3);
+    osc.start(now);
+    osc.stop(now + 0.3);
+  } else if (type === 'wrong') {
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(100, now);
+    gain.gain.setValueAtTime(0.2, now);
+    gain.gain.linearRampToValueAtTime(0, now + 0.3);
+    osc.start(now);
+    osc.stop(now + 0.3);
+  }
+};
+
+/* -------------------------------------------------------------------------- */
+/* MAIN COMPONENT                               */
+/* -------------------------------------------------------------------------- */
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('menu'); 
+  const [role, setRole] = useState('spectator'); 
+  const [roomCode, setRoomCode] = useState('');
+  const [playerName, setPlayerName] = useState('');
+  const [playerSkin, setPlayerSkin] = useState(SKINS[0]);
+  const [roomData, setRoomData] = useState(null);
+  const [error, setError] = useState('');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  useEffect(() => {
+    if (!auth) return;
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+         try {
+            await signInWithCustomToken(auth, __initial_auth_token);
+         } catch(e) {
+            await signInAnonymously(auth);
+         }
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if (u && !playerName) {
+        setPlayerName(NAMES[Math.floor(Math.random() * NAMES.length)]);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!user || !roomCode || view === 'bot_game') return;
+
+    // RULE 1: Even number of segments for document path
+    // Path: artifacts/{appId}/public/data/gamerooms/{roomCode}
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', roomCode);
+    const unsub = onSnapshot(docRef, (snap) => {
+      if (snap.exists()) {
+        const data = snap.data();
+        setRoomData(data);
+        if (data.status === 'closed') {
+          setView('menu');
+          setError('Room closed by host');
+        }
+      } else {
+        if (view !== 'menu' && view !== 'lobby') {
+           setView('menu');
+           setError('Room does not exist');
+        }
+      }
+    }, (err) => {
+      setError("Connection lost");
+    });
+
+    return () => unsub();
+  }, [user, roomCode, view]);
+
+  const createRoom = async () => {
+    if (!user || !playerName) return;
+    const code = generateRoomCode();
+    setRoomCode(code);
+    setRole('host');
+    
+    const roomDoc = {
+      hostId: user.uid,
+      hostName: playerName,
+      created: serverTimestamp(),
+      code: code,
+      phase: 'lobby', 
+      currentQuestion: '',
+      currentAnswer: '',
+      buzzerWinner: null, 
+      players: {} 
+    };
+
+    try {
+      // RULE 1: Corrected path
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', code), roomDoc);
+      setView('lobby');
+    } catch (e) {
+      setError("Failed to create room: " + e.message);
+    }
+  };
+
+  const joinRoom = async (codeInput) => {
+    if (!user || !playerName || !codeInput) return;
+    const code = codeInput.toUpperCase();
+    
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', code);
+      const snap = await getDoc(ref);
+      
+      if (!snap.exists()) {
+        setError("Room not found");
+        return;
+      }
+
+      const playerData = {
+        name: playerName,
+        skin: playerSkin,
+        score: 0,
+        uid: user.uid,
+        joinedAt: Date.now()
+      };
+
+      await updateDoc(ref, {
+        [`players.${user.uid}`]: playerData
+      });
+
+      setRoomCode(code);
+      setRole('player');
+      setView('lobby');
+    } catch (e) {
+      setError("Could not join: " + e.message);
+    }
+  };
+
+  const startBotGame = () => {
+    setView('bot_game');
+    setRole('player');
+  };
+
+  const handleSound = (type) => {
+    if(soundEnabled) playSound(type);
+  };
+
+  if (!user) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-slate-900 text-white">
+        <Loader2 className="w-8 h-8 animate-spin text-purple-500" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-900 text-slate-100 font-sans selection:bg-purple-500/30">
+      <div className="fixed inset-0 pointer-events-none overflow-hidden">
+        <div className="absolute top-0 left-1/4 w-96 h-96 bg-purple-600/20 rounded-full blur-[100px]" />
+        <div className="absolute bottom-0 right-1/4 w-96 h-96 bg-blue-600/20 rounded-full blur-[100px]" />
+      </div>
+
+      <div className="relative z-10 min-h-screen flex flex-col">
+        <header className="p-4 flex justify-between items-center border-b border-white/5 bg-slate-900/50 backdrop-blur-sm">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 bg-gradient-to-br from-purple-500 to-blue-500 rounded-lg flex items-center justify-center">
+              <Zap className="w-5 h-5 text-white fill-white" />
+            </div>
+            <h1 className="font-bold text-lg tracking-tight">Noodlie QUIZ<span className="text-purple-400">!</span></h1>
+          </div>
+          <button 
+            onClick={() => setSoundEnabled(!soundEnabled)}
+            className="p-2 rounded-full hover:bg-white/10 transition-colors"
+          >
+            {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
+          </button>
+        </header>
+
+        <main className="flex-grow flex flex-col p-4 md:p-6 max-w-5xl mx-auto w-full">
+          {error && (
+            <div className="mb-4 p-3 bg-red-500/20 border border-red-500/50 text-red-200 rounded-lg flex items-center justify-between animate-in fade-in slide-in-from-top-2">
+              <span>{error}</span>
+              <button onClick={() => setError('')}><X size={16} /></button>
+            </div>
+          )}
+
+          {view === 'menu' && (
+            <MainMenu 
+              name={playerName} 
+              setName={setPlayerName} 
+              skin={playerSkin}
+              setSkin={setPlayerSkin}
+              onCreate={createRoom} 
+              onJoin={joinRoom} 
+              onBotMode={startBotGame}
+            />
+          )}
+
+          {view === 'lobby' && roomData && (
+             <Lobby 
+               room={roomData} 
+               isHost={role === 'host'} 
+               userId={user.uid}
+               onLeave={() => setView('menu')}
+             />
+          )}
+
+          {view === 'lobby' && !roomData && role === 'player' && (
+             <div className="flex-1 flex items-center justify-center">
+                <Loader2 className="animate-spin text-purple-400" />
+             </div>
+          )}
+
+          {view === 'bot_game' && (
+            <BotGame 
+              player={{ name: playerName, skin: playerSkin, uid: 'local-player' }} 
+              onExit={() => setView('menu')}
+              onPlaySound={handleSound}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* SUB COMPONENTS                              */
+/* -------------------------------------------------------------------------- */
+
+function MainMenu({ name, setName, skin, setSkin, onCreate, onJoin, onBotMode }) {
+  const [joinCode, setJoinCode] = useState('');
+  const [activeTab, setActiveTab] = useState('join');
+
+  return (
+    <div className="flex flex-col items-center justify-center flex-grow py-8 animate-in zoom-in-95 duration-300">
+      <div className="w-full max-w-md mb-8 bg-white/5 p-6 rounded-2xl border border-white/10 shadow-2xl backdrop-blur-md">
+        <h2 className="text-sm uppercase tracking-wider text-slate-400 mb-4 font-semibold">Your Profile</h2>
+        <div className="flex flex-col gap-4">
+          <div className="flex gap-4 items-center">
+            <div className="relative group cursor-pointer">
+              <div className="w-16 h-16 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-2xl flex items-center justify-center text-3xl shadow-inner border border-white/20">
+                {skin}
+              </div>
+              <div className="absolute -bottom-2 -right-2 bg-slate-800 rounded-full p-1 border border-white/10">
+                <Settings size={12} />
+              </div>
+            </div>
+            <div className="flex-grow">
+              <label className="text-xs text-slate-400 ml-1 mb-1 block">Display Name</label>
+              <input 
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full bg-slate-900/50 border border-white/10 rounded-lg px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 transition-all placeholder:text-slate-600"
+                placeholder="Enter name..."
+                maxLength={12}
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-6 gap-2 mt-2 p-2 bg-black/20 rounded-xl">
+             {SKINS.map(s => (
+               <button 
+                 key={s} 
+                 onClick={() => setSkin(s)}
+                 className={`w-8 h-8 md:w-10 md:h-10 flex items-center justify-center rounded-lg text-lg hover:bg-white/10 transition ${skin === s ? 'bg-white/20 ring-1 ring-white/50' : ''}`}
+               >
+                 {s}
+               </button>
+             ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full max-w-4xl">
+        <div 
+          onClick={() => setActiveTab('join')}
+          className={`cursor-pointer p-6 rounded-2xl border transition-all duration-300 ${activeTab === 'join' ? 'bg-purple-600/20 border-purple-500/50 shadow-purple-900/20 shadow-lg scale-[1.02]' : 'bg-white/5 border-white/5 hover:bg-white/10'}`}
+        >
+          <div className="w-10 h-10 rounded-full bg-purple-500/20 flex items-center justify-center mb-4 text-purple-400">
+             <Users size={20} />
+          </div>
+          <h3 className="font-bold text-lg mb-2">Join Game</h3>
+          <p className="text-sm text-slate-400 mb-4">Enter a code to join a friend's room.</p>
+          {activeTab === 'join' && (
+            <div className="space-y-3 animate-in fade-in slide-in-from-bottom-2">
+              <input 
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                placeholder="ROOM CODE"
+                className="w-full bg-black/30 border border-white/10 rounded-lg px-4 py-2 text-center tracking-widest font-mono text-lg focus:outline-none focus:border-purple-500"
+                maxLength={4}
+              />
+              <button 
+                onClick={() => onJoin(joinCode)}
+                disabled={joinCode.length < 4}
+                className="w-full bg-purple-600 hover:bg-purple-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-2 rounded-lg transition-colors flex items-center justify-center gap-2"
+              >
+                Join <ArrowRight size={16} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div 
+          onClick={() => setActiveTab('create')}
+          className={`cursor-pointer p-6 rounded-2xl border transition-all duration-300 ${activeTab === 'create' ? 'bg-blue-600/20 border-blue-500/50 shadow-blue-900/20 shadow-lg scale-[1.02]' : 'bg-white/5 border-white/5 hover:bg-white/10'}`}
+        >
+          <div className="w-10 h-10 rounded-full bg-blue-500/20 flex items-center justify-center mb-4 text-blue-400">
+             <Trophy size={20} />
+          </div>
+          <h3 className="font-bold text-lg mb-2">Host Game</h3>
+          <p className="text-sm text-slate-400 mb-4">Create a room and control the board.</p>
+          {activeTab === 'create' && (
+             <button 
+                onClick={onCreate}
+                className="w-full mt-auto bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 rounded-lg transition-colors animate-in fade-in slide-in-from-bottom-2"
+              >
+                Create Room
+              </button>
+          )}
+        </div>
+
+        <div 
+          onClick={() => setActiveTab('bot')}
+          className={`cursor-pointer p-6 rounded-2xl border transition-all duration-300 ${activeTab === 'bot' ? 'bg-emerald-600/20 border-emerald-500/50 shadow-emerald-900/20 shadow-lg scale-[1.02]' : 'bg-white/5 border-white/5 hover:bg-white/10'}`}
+        >
+          <div className="w-10 h-10 rounded-full bg-emerald-500/20 flex items-center justify-center mb-4 text-emerald-400">
+             <Cpu size={20} />
+          </div>
+          <h3 className="font-bold text-lg mb-2">Solo / Bots</h3>
+          <p className="text-sm text-slate-400 mb-4">Practice your buzzing skills against AI.</p>
+          {activeTab === 'bot' && (
+             <button 
+                onClick={onBotMode}
+                className="w-full mt-auto bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 rounded-lg transition-colors animate-in fade-in slide-in-from-bottom-2"
+              >
+                Start Practice
+              </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Lobby({ room, isHost, userId, onLeave }) {
+  if (room.phase !== 'lobby') {
+    return isHost ? <MultiplayerHost room={room} /> : <MultiplayerClient room={room} userId={userId} />;
+  }
+
+  const players = Object.values(room.players || {});
+
+  const startGame = async () => {
+    if (!isHost) return;
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', room.code), {
+        phase: 'reading',
+        currentQuestion: 'Get Ready!',
+        buzzerWinner: null
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center w-full max-w-4xl mx-auto animate-in fade-in">
+      <div className="bg-white/5 border border-white/10 rounded-3xl p-8 w-full text-center mb-6 relative overflow-hidden">
+        <div className="absolute inset-0 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] opacity-20" />
+        <h2 className="text-3xl font-black mb-2 relative z-10">Waiting Lobby</h2>
+        <div className="inline-flex items-center gap-3 bg-black/40 px-6 py-3 rounded-full border border-white/10 relative z-10">
+          <span className="text-slate-400 uppercase text-xs font-bold tracking-widest">Room Code</span>
+          <span className="text-3xl font-mono text-purple-400 tracking-widest font-bold select-all">{room.code}</span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4 w-full mb-8">
+        {players.map((p) => (
+          <div key={p.uid} className="bg-slate-800/50 border border-white/5 p-4 rounded-xl flex flex-col items-center gap-2 animate-in zoom-in-50">
+            <div className="text-4xl">{p.skin}</div>
+            <div className="font-bold truncate w-full text-center">{p.name}</div>
+            {p.uid === room.hostId && <span className="text-[10px] bg-yellow-500/20 text-yellow-500 px-2 py-0.5 rounded uppercase font-bold">Host</span>}
+          </div>
+        ))}
+        {Array.from({ length: Math.max(0, 4 - players.length) }).map((_, i) => (
+          <div key={i} className="border-2 border-dashed border-white/5 rounded-xl flex items-center justify-center p-4">
+            <span className="text-slate-600 text-sm">Waiting...</span>
+          </div>
+        ))}
+      </div>
+
+      {isHost ? (
+        <button 
+          onClick={startGame}
+          disabled={players.length < 1}
+          className="bg-green-600 hover:bg-green-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xl font-bold py-4 px-12 rounded-2xl shadow-lg shadow-green-900/20 transition-all hover:scale-105 active:scale-95 flex items-center gap-2"
+        >
+          <Play fill="currentColor" /> Start Game
+        </button>
+      ) : (
+        <div className="text-slate-400 flex items-center gap-2 animate-pulse">
+           <Loader2 className="animate-spin" /> Waiting for host to start...
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MultiplayerHost({ room }) {
+  const [customQ, setCustomQ] = useState('');
+  const [customA, setCustomA] = useState('');
+
+  const docRef = useMemo(() => doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', room.code), [room.code]);
+
+  const updatePhase = async (newPhase, updates = {}) => {
+    await updateDoc(docRef, { phase: newPhase, ...updates });
+  };
+
+  const handleNextQuestion = async (q, a) => {
+    await updatePhase('reading', {
+      currentQuestion: q,
+      currentAnswer: a,
+      buzzerWinner: null
+    });
+  };
+
+  const openBuzzers = async () => {
+    await updatePhase('open');
+  };
+
+  const handleScore = async (amount) => {
+    if (!room.buzzerWinner) return;
+
+    const winnerId = room.buzzerWinner.userId;
+    const currentScore = room.players[winnerId]?.score || 0;
+    
+    if (amount > 0) playSound('correct');
+    else playSound('wrong');
+
+    await updateDoc(docRef, {
+      [`players.${winnerId}.score`]: currentScore + amount,
+      phase: 'reading', 
+      buzzerWinner: null
+    });
+  };
+
+  const resetBuzzers = async () => {
+     await updatePhase('open', { buzzerWinner: null });
+  };
+
+  return (
+    <div className="w-full max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="lg:col-span-2 flex flex-col gap-6">
+        <div className="bg-slate-800/80 backdrop-blur border border-white/10 rounded-2xl p-6 shadow-2xl relative overflow-hidden min-h-[200px] flex flex-col justify-center items-center text-center">
+           <div className="uppercase text-xs font-bold text-slate-500 tracking-widest mb-2">Current Question</div>
+           <h2 className="text-2xl md:text-3xl font-bold text-white mb-4">{room.currentQuestion || "Waiting for question..."}</h2>
+           
+           {room.phase === 'judging' && room.buzzerWinner && (
+             <div className="absolute inset-0 bg-purple-900/90 flex flex-col items-center justify-center animate-in zoom-in">
+                <div className="text-6xl mb-2">{room.buzzerWinner.avatar}</div>
+                <div className="text-2xl font-bold">{room.buzzerWinner.name} BUZZED!</div>
+                <div className="mt-4 text-purple-200">Answer: <span className="font-bold text-white">{room.currentAnswer || "N/A"}</span></div>
+                
+                <div className="flex gap-4 mt-8">
+                   <button onClick={() => handleScore(10)} className="bg-green-600 hover:bg-green-500 p-4 rounded-xl flex items-center gap-2 font-bold"><Check size={18} /> Correct (+10)</button>
+                   <button onClick={() => handleScore(-5)} className="bg-red-600 hover:bg-red-500 p-4 rounded-xl flex items-center gap-2 font-bold"><X size={18} /> Wrong (-5)</button>
+                   <button onClick={resetBuzzers} className="bg-slate-600 hover:bg-slate-500 px-4 py-2 rounded-xl text-sm font-bold">Retry</button>
+                </div>
+             </div>
+           )}
+
+           {room.phase === 'reading' && (
+             <button onClick={openBuzzers} className="bg-blue-600 hover:bg-blue-500 text-white px-8 py-3 rounded-xl font-bold shadow-lg shadow-blue-900/20 transform transition active:scale-95">
+               OPEN BUZZERS
+             </button>
+           )}
+
+           {room.phase === 'open' && (
+             <div className="text-emerald-400 font-bold animate-pulse flex items-center gap-2">
+               <div className="w-3 h-3 bg-emerald-500 rounded-full" /> BUZZERS OPEN
+             </div>
+           )}
+        </div>
+
+        <div className="bg-white/5 border border-white/10 rounded-2xl p-6">
+          <h3 className="font-bold text-slate-400 text-sm uppercase mb-4">Quick Questions</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+            {SAMPLE_QUESTIONS.map((q, i) => (
+              <button 
+                key={i} 
+                onClick={() => handleNextQuestion(q.q, q.a)}
+                className="text-left bg-black/20 hover:bg-white/5 p-3 rounded-lg text-sm border border-transparent hover:border-white/10 transition-colors truncate"
+              >
+                {q.q}
+              </button>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <input 
+              value={customQ} 
+              onChange={(e) => setCustomQ(e.target.value)} 
+              placeholder="Custom Question..." 
+              className="bg-black/20 border border-white/10 rounded-lg px-4 py-2 flex-grow focus:outline-none focus:border-purple-500"
+            />
+            <input 
+              value={customA} 
+              onChange={(e) => setCustomA(e.target.value)} 
+              placeholder="Answer..." 
+              className="bg-black/20 border border-white/10 rounded-lg px-4 py-2 w-1/3 focus:outline-none focus:border-purple-500"
+            />
+            <button 
+               onClick={() => { if(customQ) { handleNextQuestion(customQ, customA); setCustomQ(''); setCustomA(''); }}}
+               className="bg-purple-600 hover:bg-purple-500 px-4 rounded-lg"
+            >
+              Set
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-slate-800/50 backdrop-blur border border-white/10 rounded-2xl p-6 flex flex-col">
+        <h3 className="font-bold text-white mb-4 flex items-center gap-2"><Users size={18} /> Scoreboard</h3>
+        <div className="space-y-3 overflow-y-auto max-h-[60vh] custom-scrollbar">
+          {Object.values(room.players || {}).sort((a,b) => b.score - a.score).map((p) => (
+             <div key={p.uid} className={`flex items-center justify-between p-3 rounded-xl border ${room.buzzerWinner?.userId === p.uid ? 'bg-purple-600/30 border-purple-500' : 'bg-white/5 border-white/5'}`}>
+                <div className="flex items-center gap-3">
+                  <div className="text-2xl">{p.skin}</div>
+                  <div>
+                    <div className="font-bold">{p.name}</div>
+                    <div className="text-xs text-slate-400">Points</div>
+                  </div>
+                </div>
+                <div className="text-2xl font-mono font-bold text-purple-400">{p.score}</div>
+             </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MultiplayerClient({ room, userId }) {
+  const myPlayer = room.players[userId] || {};
+  const isMyBuzz = room.buzzerWinner?.userId === userId;
+  const canBuzz = room.phase === 'open';
+
+  const buzz = async () => {
+    if (!canBuzz) return;
+    
+    playSound('buzz');
+    const ref = doc(db, 'artifacts', appId, 'public', 'data', 'gamerooms', room.code);
+    try {
+       await runTransaction(db, async (transaction) => {
+         const sfDoc = await transaction.get(ref);
+         if (!sfDoc.exists()) return;
+         
+         const data = sfDoc.data();
+         if (data.phase === 'open' && !data.buzzerWinner) {
+            transaction.update(ref, {
+               phase: 'judging',
+               buzzerWinner: {
+                  userId: userId,
+                  name: myPlayer.name,
+                  avatar: myPlayer.skin
+               }
+            });
+         }
+       });
+    } catch (e) {
+      console.log("Buzz failed", e);
+    }
+  };
+
+  return (
+    <div className="w-full max-w-md mx-auto flex flex-col h-[80vh]">
+      <div className="bg-white/10 backdrop-blur rounded-2xl p-4 flex items-center justify-between mb-6 border border-white/10">
+        <div className="flex items-center gap-3">
+           <div className="text-3xl bg-black/20 rounded-lg p-1">{myPlayer.skin}</div>
+           <div>
+             <div className="font-bold text-lg">{myPlayer.name}</div>
+             <div className="text-xs text-slate-400 uppercase tracking-wider">Contestant</div>
+           </div>
+        </div>
+        <div className="text-right">
+           <div className="text-xs text-slate-400 uppercase tracking-wider">Score</div>
+           <div className="text-3xl font-mono font-bold text-purple-400">{myPlayer.score}</div>
+        </div>
+      </div>
+
+      <div className="flex-grow flex flex-col items-center justify-center relative">
+         <div className="absolute top-0 w-full text-center p-4">
+            <h3 className="text-slate-400 text-xs uppercase tracking-widest mb-2">Current Question</h3>
+            <p className="text-xl md:text-2xl font-bold leading-tight">{room.currentQuestion || "Waiting..."}</p>
+         </div>
+
+         <div className="relative">
+            <div className={`absolute inset-0 rounded-full blur-3xl transition-all duration-300 ${canBuzz ? 'bg-red-500/50 scale-125 animate-pulse' : 'bg-transparent scale-100'}`} />
+            <button
+              onMouseDown={buzz}
+              onTouchStart={(e) => { e.preventDefault(); buzz(); }}
+              disabled={!canBuzz}
+              className={`
+                relative w-64 h-64 rounded-full border-8 shadow-2xl transition-all duration-100 flex flex-col items-center justify-center
+                ${canBuzz 
+                  ? 'bg-gradient-to-t from-red-600 to-red-500 border-red-800 shadow-red-900/50 translate-y-0 active:translate-y-2 active:shadow-none cursor-pointer' 
+                  : 'bg-slate-700 border-slate-600 shadow-black/50 grayscale opacity-80 cursor-not-allowed translate-y-2'
+                }
+              `}
+            >
+              <div className="text-3xl font-black text-red-900/50 drop-shadow-sm uppercase tracking-widest">Buzz</div>
+            </button>
+         </div>
+
+         <div className="mt-12 h-12 flex items-center justify-center w-full">
+            {room.phase === 'judging' && (
+               <div className={`px-6 py-2 rounded-full font-bold animate-in zoom-in ${isMyBuzz ? 'bg-green-500 text-black' : 'bg-slate-800 text-slate-400'}`}>
+                 {isMyBuzz ? "YOU BUZZED!" : `${room.buzzerWinner?.name} buzzed!`}
+               </div>
+            )}
+            {room.phase === 'reading' && <div className="text-blue-400 animate-pulse">Listen carefully...</div>}
+         </div>
+      </div>
+    </div>
+  );
+}
+
+function BotGame({ player, onExit, onPlaySound }) {
+  const [phase, setPhase] = useState('lobby'); 
+  const [question, setQuestion] = useState(null);
+  const [bots, setBots] = useState([]);
+  const [buzzerWinner, setBuzzerWinner] = useState(null);
+  const [score, setScore] = useState(0);
+  const [timers, setTimers] = useState([]);
+  const [feedback, setFeedback] = useState('');
+
+  useEffect(() => {
+    const newBots = [
+      { id: 'b1', name: 'Bot Anna', skin: '🐱', score: 0 },
+      { id: 'b2', name: 'Bot Bob', skin: '🐶', score: 0 },
+      { id: 'b3', name: 'Bot Carl', skin: '🐻', score: 0 },
+    ];
+    setBots(newBots);
+    const t = setTimeout(() => nextRound(), 1500);
+    return () => clearTimeout(t);
+  }, []);
+
+  const nextRound = () => {
+    setBuzzerWinner(null);
+    setFeedback('');
+    const q = SAMPLE_QUESTIONS[Math.floor(Math.random() * SAMPLE_QUESTIONS.length)];
+    setQuestion(q);
+    setPhase('reading');
+
+    setTimeout(() => {
+      setPhase('open');
+      onPlaySound('start'); 
+
+      const newTimers = [];
+      ['b1', 'b2', 'b3'].forEach(bid => {
+         const reaction = 500 + Math.random() * 4000;
+         const willBuzz = Math.random() > 0.3;
+         if (willBuzz) {
+            const t = setTimeout(() => handleBotBuzz(bid), reaction);
+            newTimers.push(t);
+         }
+      });
+      setTimers(newTimers);
+    }, 2000);
+  };
+
+  const handleBotBuzz = (botId) => {
+    setPhase(current => {
+      if (current === 'open') {
+        onPlaySound('buzz');
+        return 'judging_bot';
+      }
+      return current;
+    });
+    setBuzzerWinner(prev => {
+        if (!prev) return bots.find(b => b.id === botId);
+        return prev;
+    });
+  };
+
+  useEffect(() => {
+    if (phase === 'judging_bot' && buzzerWinner) {
+       setTimeout(() => {
+          const isCorrect = Math.random() > 0.2;
+          if (isCorrect) {
+             setBots(prev => prev.map(b => b.id === buzzerWinner.id ? { ...b, score: b.score + 10 } : b));
+             setFeedback(`${buzzerWinner.name} got it right! (${question.a})`);
+          } else {
+             setBots(prev => prev.map(b => b.id === buzzerWinner.id ? { ...b, score: b.score - 5 } : b));
+             setFeedback(`${buzzerWinner.name} was wrong!`);
+          }
+          setTimeout(nextRound, 2000);
+       }, 1500);
+    }
+  }, [phase, buzzerWinner]);
+
+  const handlePlayerBuzz = () => {
+    if (phase !== 'open') return;
+    timers.forEach(t => clearTimeout(t));
+    onPlaySound('buzz');
+    setPhase('judging_player');
+    setBuzzerWinner(player);
+  };
+
+  const handlePlayerAnswer = (correct) => {
+     if (correct) {
+        setScore(s => s + 10);
+        setFeedback("Correct! +10 Points");
+        onPlaySound('correct');
+     } else {
+        setScore(s => s - 5);
+        setFeedback("Wrong! -5 Points");
+        onPlaySound('wrong');
+     }
+     setTimeout(nextRound, 1500);
+  };
+
+  return (
+    <div className="w-full max-w-4xl mx-auto flex flex-col items-center min-h-[80vh] relative">
+      <button onClick={onExit} className="absolute top-0 left-0 p-2 text-slate-400 hover:text-white flex items-center gap-2"><ArrowRight className="rotate-180" size={16}/> Exit Practice</button>
+      
+      <div className="flex gap-4 mb-8 mt-8">
+        {bots.map(b => (
+          <div key={b.id} className={`bg-slate-800 p-3 rounded-xl border border-white/5 flex flex-col items-center min-w-[100px] transition-all ${buzzerWinner?.id === b.id ? 'ring-2 ring-yellow-500 scale-110 bg-yellow-500/10' : 'opacity-70'}`}>
+             <div className="text-2xl mb-1">{b.skin}</div>
+             <div className="text-xs font-bold">{b.name}</div>
+             <div className="text-purple-400 font-mono">{b.score}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="w-full max-w-md bg-white/5 backdrop-blur-lg border border-white/10 rounded-3xl p-6 flex flex-col items-center shadow-2xl">
+         <div className="w-full flex justify-between items-center mb-6">
+            <div className="flex items-center gap-2">
+               <span className="text-2xl">{player.skin}</span>
+               <div className="font-bold">{player.name} (You)</div>
+            </div>
+            <div className="text-2xl font-mono text-purple-400 font-bold">{score}</div>
+         </div>
+
+         <div className="h-24 w-full flex items-center justify-center text-center mb-6">
+            {phase === 'lobby' && <Loader2 className="animate-spin text-slate-500" />}
+            {phase === 'reading' && <h3 className="text-xl font-bold animate-in slide-in-from-bottom-2">{question?.q}</h3>}
+            {(phase === 'open' || phase.startsWith('judging')) && <h3 className="text-xl font-bold">{question?.q}</h3>}
+         </div>
+
+         <div className="relative mb-6">
+            <button
+              onMouseDown={handlePlayerBuzz}
+              disabled={phase !== 'open'}
+              className={`
+                w-48 h-48 rounded-full border-8 shadow-xl flex items-center justify-center transition-all
+                ${phase === 'open' 
+                  ? 'bg-red-600 border-red-800 shadow-red-900/50 hover:scale-105 active:scale-95 cursor-pointer' 
+                  : 'bg-slate-700 border-slate-600 grayscale cursor-not-allowed'
+                }
+              `}
+            >
+              <span className="text-2xl font-black text-red-900/50 tracking-widest uppercase">Buzz</span>
+            </button>
+         </div>
+
+         <div className="h-16 w-full flex items-center justify-center">
+            {phase === 'judging_player' && (
+               <div className="flex flex-col items-center gap-3 animate-in zoom-in">
+                  <p className="text-lg font-bold text-white mb-2">Answer: {question?.a}</p>
+                  <div className="flex gap-2">
+                     <button onClick={() => handlePlayerAnswer(true)} className="bg-green-600 hover:bg-green-500 px-4 py-2 rounded-lg text-sm font-bold">I Got It</button>
+                     <button onClick={() => handlePlayerAnswer(false)} className="bg-red-600 hover:bg-red-500 px-4 py-2 rounded-lg text-sm font-bold">I Missed</button>
+                  </div>
+               </div>
+            )}
+            
+            {phase === 'judging_bot' && (
+               <div className="bg-yellow-500/20 text-yellow-200 px-4 py-2 rounded-lg animate-in slide-in-from-bottom">
+                  {feedback || `${buzzerWinner?.name} is answering...`}
+               </div>
+            )}
+
+            {feedback && phase !== 'judging_bot' && phase !== 'judging_player' && (
+               <div className="font-bold text-white">{feedback}</div>
+            )}
+         </div>
+      </div>
+    </div>
+  );
+}
